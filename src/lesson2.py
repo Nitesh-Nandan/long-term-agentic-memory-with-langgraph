@@ -1,0 +1,354 @@
+"""
+Lesson 2: Email Triage and Response Agent with LangGraph
+
+This lesson demonstrates building an intelligent email management system using LangGraph.
+The system consists of two main components:
+1. A triage router that classifies incoming emails
+2. A response agent that handles emails requiring replies
+
+Key Concepts:
+- State management with TypedDict
+- Conditional routing based on email classification
+- Tool usage for email and calendar management
+- Structured output for consistent decision making
+"""
+
+import os
+from dotenv import load_dotenv
+from pydantic import BaseModel, Field
+from typing_extensions import TypedDict, Literal, Annotated
+from langchain.chat_models import init_chat_model
+from langchain_core.tools import tool
+from langgraph.prebuilt import create_react_agent
+from langgraph.graph import StateGraph, START, END, add_messages
+from langgraph.types import Command
+from prompts import triage_system_prompt, triage_user_prompt, agent_system_prompt
+
+# Load environment variables
+_ = load_dotenv()
+
+
+# ============================================================================
+# CONFIGURATION AND PROFILE SETUP
+# ============================================================================
+
+# User profile configuration
+profile = {
+    "name": "John",
+    "full_name": "John Doe",
+    "user_profile_background": "Senior software engineer leading a team of 5 developers",
+}
+
+# Triage rules for email classification
+prompt_instructions = {
+    "triage_rules": {
+        "ignore": "Marketing newsletters, spam emails, mass company announcements",
+        "notify": "Team member out sick, build system notifications, project status updates",
+        "respond": "Direct questions from team members, meeting requests, critical bug reports",
+    },
+    "agent_instructions": "Use these tools when appropriate to help manage John's tasks efficiently."
+}
+
+# Example email for testing
+email = {
+    "from": "Alice Smith <alice.smith@company.com>",
+    "to": "John Doe <john.doe@company.com>",
+    "subject": "Quick question about API documentation",
+    "body": """
+Hi John,
+
+I was reviewing the API documentation for the new authentication service and noticed a few endpoints seem to be missing from the specs. Could you help clarify if this was intentional or if we should update the docs?
+
+Specifically, I'm looking at:
+- /auth/refresh
+- /auth/validate
+
+Thanks!
+Alice""",
+}
+
+
+# ============================================================================
+# EMAIL TRIAGE ROUTER
+# ============================================================================
+
+# Initialize the language model
+llm = init_chat_model(model="openai:gpt-4o-mini")
+
+class Router(BaseModel):
+    """
+    Structured output model for email classification.
+    
+    The router analyzes incoming emails and categorizes them into three types:
+    - ignore: Emails that can be safely ignored
+    - notify: Important information that doesn't require a response
+    - respond: Emails that need a direct response
+    """
+    reasoning: str = Field(
+        description="Step-by-step reasoning behind the classification."
+    )
+    classification: Literal["ignore", "respond", "notify"] = Field(
+        description="The classification of an email: 'ignore' for irrelevant emails, "
+        "'notify' for important information that doesn't need a response, "
+        "'respond' for emails that need a reply",
+    )
+
+# Create the structured output router
+llm_router = llm.with_structured_output(Router)
+
+
+# ============================================================================
+# TOOLS FOR THE RESPONSE AGENT
+# ============================================================================
+
+@tool
+def write_email(to: str, subject: str, content: str) -> str:
+    """Write and send an email to the specified recipient."""
+    # Placeholder implementation - in a real app this would send actual emails
+    return f"Email sent to {to} with subject '{subject}'"
+
+
+@tool
+def schedule_meeting(
+    attendees: list[str], 
+    subject: str, 
+    duration_minutes: int, 
+    preferred_day: str
+) -> str:
+    """Schedule a calendar meeting with the specified attendees."""
+    # Placeholder implementation - in a real app this would check calendar and schedule
+    return f"Meeting '{subject}' scheduled for {preferred_day} with {len(attendees)} attendees"
+
+
+@tool
+def check_calendar_availability(day: str) -> str:
+    """Check calendar availability for a given day."""
+    # Placeholder implementation - in a real app this would check actual calendar
+    return f"Available times on {day}: 9:00 AM, 2:00 PM, 4:00 PM"
+
+
+# ============================================================================
+# RESPONSE AGENT SETUP
+# ============================================================================
+
+def create_prompt(state):
+    """
+    Create the system prompt for the response agent.
+    
+    This function formats the agent system prompt with the user's profile
+    and instructions, then combines it with the conversation messages.
+    """
+    return [
+        {
+            "role": "system", 
+            "content": agent_system_prompt.format(
+                instructions=prompt_instructions["agent_instructions"],
+                **profile
+            )
+        }
+    ] + state['messages']
+
+# Create the response agent with tools
+tools = [write_email, schedule_meeting, check_calendar_availability]
+agent = create_react_agent(
+    "openai:gpt-4o",
+    tools=tools,
+    verbose=True,
+    prompt=create_prompt,
+)
+
+
+# ============================================================================
+# MAIN EMAIL PROCESSING GRAPH
+# ============================================================================
+
+# Define the state structure for the email processing workflow
+class State(TypedDict):
+    """State structure for the email processing workflow."""
+    email_input: dict  # Contains email details (author, to, subject, email_thread)
+    messages: Annotated[list, add_messages]  # Conversation messages
+
+
+def triage_router(state: State) -> Command[Literal["response_agent", "__end__"]]:
+    """
+    Route emails based on their classification.
+    
+    This function:
+    1. Extracts email details from the state
+    2. Uses the LLM router to classify the email
+    3. Routes to the response agent if a reply is needed
+    4. Ends the workflow for ignored or notification emails
+    
+    Returns:
+        Command: Either routes to response_agent or ends the workflow
+    """
+    # Extract email details
+    author = state['email_input']['author']
+    to = state['email_input']['to']
+    subject = state['email_input']['subject']
+    email_thread = state['email_input']['email_thread']
+
+    # Format the triage prompts
+    system_prompt = triage_system_prompt.format(
+        full_name=profile["full_name"],
+        name=profile["name"],
+        user_profile_background=profile["user_profile_background"],
+        triage_no=prompt_instructions["triage_rules"]["ignore"],
+        triage_notify=prompt_instructions["triage_rules"]["notify"],
+        triage_email=prompt_instructions["triage_rules"]["respond"],
+        examples=None
+    )
+    user_prompt = triage_user_prompt.format(
+        author=author, 
+        to=to, 
+        subject=subject, 
+        email_thread=email_thread
+    )
+    
+    # Get classification from the LLM router
+    result = llm_router.invoke([
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ])
+    
+    # Route based on classification
+    if result.classification == "respond":
+        print("📧 Classification: RESPOND - This email requires a response")
+        goto = "response_agent"
+        update = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": f"Respond to the email {state['email_input']}",
+                }
+            ]
+        }
+    elif result.classification == "ignore":
+        print("🚫 Classification: IGNORE - This email can be safely ignored")
+        update = None
+        goto = END
+    elif result.classification == "notify":
+        print("🔔 Classification: NOTIFY - This email contains important information")
+        update = None
+        goto = END
+    else:
+        raise ValueError(f"Invalid classification: {result.classification}")
+    
+    return Command(goto=goto, update=update)
+
+
+# Build the email processing workflow
+email_agent = StateGraph(State)
+email_agent = email_agent.add_node("triage_router", triage_router)
+email_agent = email_agent.add_node("response_agent", agent)
+email_agent = email_agent.add_edge(START, "triage_router")
+email_agent = email_agent.compile()
+
+
+# ============================================================================
+# DEMONSTRATION AND TESTING
+# ============================================================================
+
+def test_calendar_availability():
+    """Test the response agent's calendar functionality."""
+    print("Testing calendar availability...")
+    response = agent.invoke({
+        "messages": [
+            {
+                "role": "user",
+                "content": "What's my availability for Tuesday?"
+            }
+        ]
+    })
+    print(response["messages"][-1].pretty_print())
+
+
+def test_email_triage():
+    """Test the email triage system with a marketing email."""
+    print("\nTesting email triage with marketing email...")
+    
+    # Marketing email that should be ignored
+    email_input = {
+        "author": "Marketing Team <marketing@amazingdeals.com>",
+        "to": "John Doe <john.doe@company.com>",
+        "subject": "🔥 EXCLUSIVE OFFER: Limited Time Discount on Developer Tools! 🔥",
+        "email_thread": """Dear Valued Developer,
+
+Don't miss out on this INCREDIBLE opportunity! 
+
+🚀 For a LIMITED TIME ONLY, get 80% OFF on our Premium Developer Suite! 
+
+✨ FEATURES:
+- Revolutionary AI-powered code completion
+- Cloud-based development environment
+- 24/7 customer support
+- And much more!
+
+💰 Regular Price: $999/month
+🎉 YOUR SPECIAL PRICE: Just $199/month!
+
+🕒 Hurry! This offer expires in:
+24 HOURS ONLY!
+
+Click here to claim your discount: https://amazingdeals.com/special-offer
+
+Best regards,
+Marketing Team
+---
+To unsubscribe, click here
+""",
+    }
+    
+    response = email_agent.invoke({"email_input": email_input})
+    
+    # Display the response messages
+    for m in response["messages"]:
+        m.pretty_print()
+
+
+def test_team_email():
+    """Test the email triage system with a team member's email."""
+    print("\nTesting email triage with team member email...")
+    
+    # Team member email that should get a response
+    team_email = {
+        "author": "Alice Smith <alice.smith@company.com>",
+        "to": "John Doe <john.doe@company.com>",
+        "subject": "Quick question about API documentation",
+        "email_thread": """Hi John,
+
+I was reviewing the API documentation for the new authentication service and noticed a few endpoints seem to be missing from the specs. Could you help clarify if this was intentional or if we should update the docs?
+
+Specifically, I'm looking at:
+- /auth/refresh
+- /auth/validate
+
+Thanks!
+Alice""",
+    }
+    
+    response = email_agent.invoke({"email_input": team_email})
+    
+    # Display the response messages
+    for m in response["messages"]:
+        m.pretty_print()
+
+
+if __name__ == "__main__":
+    """Run the demonstration tests."""
+    print("=" * 60)
+    print("EMAIL TRIAGE AND RESPONSE AGENT DEMONSTRATION")
+    print("=" * 60)
+    
+    # # Test calendar functionality
+    # test_calendar_availability()
+    
+    # # Test email triage with marketing email (should be ignored)
+    # test_email_triage()
+    
+    # Test email triage with team email (should get response)
+    test_team_email()
+    
+    print("\n" + "=" * 60)
+    print("DEMONSTRATION COMPLETE")
+    print("=" * 60) 
