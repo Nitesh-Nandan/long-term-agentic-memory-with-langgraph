@@ -126,17 +126,25 @@ def check_calendar_availability(day: str) -> str:
 # ============================================================================
 
 # Create memory tools
-manage_memory_tool = create_manage_memory_tool()
-search_memory_tool = create_search_memory_tool()
-
-# Create memory store
-from langmem import create_memory_store
-store = create_memory_store(
+manage_memory_tool = create_manage_memory_tool(
+    namespace=(
+        "email_assistant", 
+        "{langgraph_user_id}",
+        "collection"
+    )
+)
+search_memory_tool = create_search_memory_tool(
     namespace=(
         "email_assistant",
         "{langgraph_user_id}",
         "collection"
     )
+)
+
+# Create memory store
+from langgraph.store.memory import InMemoryStore
+store = InMemoryStore(
+    index={"embed": "openai:text-embedding-3-small"}
 )
 
 
